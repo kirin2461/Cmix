@@ -1,0 +1,8 @@
+# oracle: cmix-lite v3, Config::new(0, 192), FNV-1a(поток)
+# формат: <имя> <сжатых байт> <fnv1a>
+empty 1 af63bd4c8601b7df
+one 2 08364f07b4eef7e9
+periodic8 42 1f30becd13385395
+text_ru 135 ac4959fd2c57b7d8
+zeros 39 f175ab6d5102fcc2
+ramp 299 b1d0e39ffe50b73c

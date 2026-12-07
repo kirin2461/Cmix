@@ -1,0 +1,225 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>cmix-lite — демо собственного CM-архиватора</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 15px/1.55 -apple-system, "Segoe UI", Roboto, sans-serif;
+         background: #0e1116; color: #d7dde7; }
+  header { padding: 28px 22px 18px; border-bottom: 1px solid #1e2733;
+           background: linear-gradient(180deg, #131a23, #0e1116); }
+  h1 { margin: 0 0 6px; font-size: 21px; font-weight: 650; letter-spacing: -.02em; }
+  h1 span { color: #5ad1a0; }
+  .sub { color: #8b98a9; font-size: 13px; max-width: 780px; }
+  main { padding: 22px; display: grid; gap: 20px; max-width: 1080px; }
+  section { background: #131a23; border: 1px solid #1e2733; border-radius: 12px; padding: 18px; }
+  h2 { margin: 0 0 12px; font-size: 15px; font-weight: 620; color: #e8eef7; }
+  h2 small { color: #6f7d90; font-weight: 400; }
+  textarea, input[type=file] { width: 100%; }
+  textarea { min-height: 130px; resize: vertical; background: #0b0f14; color: #cfd8e4;
+             border: 1px solid #23303f; border-radius: 8px; padding: 11px;
+             font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 13px; }
+  button { background: #1d6f52; color: #eafff5; border: 1px solid #2a8d69; border-radius: 8px;
+           padding: 9px 16px; font-size: 14px; font-weight: 550; cursor: pointer; }
+  button:hover { background: #258463; }
+  button:disabled { opacity: .5; cursor: progress; }
+  button.ghost { background: #1a222d; border-color: #2a3644; color: #c2ccda; }
+  .row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; margin-top: 12px; }
+  table { width: 100%; border-collapse: collapse; margin-top: 14px; font-size: 13.5px; }
+  th, td { text-align: right; padding: 7px 9px; border-bottom: 1px solid #1c2531; }
+  th:first-child, td:first-child { text-align: left; }
+  th { color: #7f8d9f; font-weight: 500; font-size: 12.5px; }
+  tr.me td { color: #7fe0b0; font-weight: 600; }
+  .hint { color: #6f7d90; font-size: 12.5px; margin-top: 8px; }
+  .bad { color: #ff8b8b; }
+  .good { color: #7fe0b0; }
+  code { background: #0b0f14; padding: 1px 5px; border-radius: 4px; font-size: 12.5px; }
+  .pill { display: inline-block; padding: 2px 8px; border-radius: 99px; font-size: 11.5px;
+          background: #1a222d; color: #93a1b3; border: 1px solid #253242; margin-right: 6px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>cmix-lite <span>·</span> контекстно-смешивающий архиватор</h1>
+  <div class="sub">
+    Собственный формат <code>.cmx</code>: 13 экспертов (6 порядковых контекстов, word, sparse,
+    match-модель, order-0, два rep-расстояния, классы байт), логит-миксер 384 набора,
+    гейтирование по классу предыдущего байта, NML-клип вероятностей
+    <code>ε(n)=1/(2√n)</code>, арифметический кодер. Сжатие выполняется настоящим
+    Rust-кодеком на сервере; в браузере считается gzip для сравнения.
+  </div>
+</header>
+
+<main>
+  <section>
+    <h2>1. Текст → сжатие <small>· gzip (браузер) против cmix-lite (сервер)</small></h2>
+    <textarea id="text">Контекстно-смешивающий архиватор предсказывает каждый бит по ансамблю моделей.
+Миксер взвешивает экспертов логистически — это KL-оптимальное решение.
+Контекстно-смешивающий архиватор предсказывает каждый следующий бит.</textarea>
+    <div class="row">
+      <button id="run">Сжать</button>
+      <button class="ghost" id="fill">Вставить 200 КиБ текста</button>
+      <input type="file" id="file" style="width:auto">
+      <span class="hint" id="status"></span>
+    </div>
+    <table id="res" hidden>
+      <thead><tr><th>метод</th><th>байт</th><th>% от исходного</th><th>бит/байт</th><th>время</th></tr></thead>
+      <tbody></tbody>
+    </table>
+    <div class="hint" id="verdict"></div>
+  </section>
+
+  <section>
+    <h2>2. Solid-режим B4 <small>· множество похожих файлов одним потоком</small></h2>
+    <div class="hint" style="margin:0 0 10px">
+      Выберите несколько файлов (например, 20 копий одного исходника). Обычный архив
+      сжимает каждый файл заново, solid — один общий поток, модель не сбрасывается.
+    </div>
+    <input type="file" id="files" multiple>
+    <div class="row"><button id="runsolid">Собрать оба архива</button><span class="hint" id="sstatus"></span></div>
+    <table id="sres" hidden>
+      <thead><tr><th>режим</th><th>размер архива</th><th>% от исходного</th><th>проверка roundtrip</th></tr></thead>
+      <tbody></tbody>
+    </table>
+  </section>
+
+  <section>
+    <h2>3. Что внутри <small>· математика за решениями</small></h2>
+    <div class="sub">
+      <span class="pill">NML / Штарков</span> клип вероятности редкого бита выведен из
+      минимаксной избыточности: <code>ε(n) = 2^-(½log₂n+1) = 1/(2√n)</code>.<br><br>
+      <span class="pill">Геометрическое микширование</span> смесь в логитах
+      <code>σ(Σ wᵢ·logit pᵢ)</code> — KL-оптимальная, даёт <code>O(s√T)</code> на <code>s</code>
+      кусочно-стационарных участках (Mattern, Veness).<br><br>
+      <span class="pill">Гейтирование</span> веса зависят от класса предыдущего байта:
+      <code>384 = 6 классов × 8 состояний × 8 бит</code>.<br><br>
+      <span class="pill">Solid</span> общий поток = один мартингал на весь набор файлов,
+      поэтому общий словарь «бесплатен»: 40 файлов по 12.5 КБ → 1.00 % вместо 32.17 %.
+    </div>
+  </section>
+</main>
+
+<script>
+const $ = (id) => document.getElementById(id);
+const kb = (n) => (n / 1024).toFixed(1) + " КиБ";
+
+async function gzipSize(bytes) {
+  if (!("CompressionStream" in window)) return null;
+  const cs = new CompressionStream("gzip");
+  const stream = new Blob([bytes]).stream().pipeThrough(cs);
+  const buf = await new Response(stream).arrayBuffer();
+  return buf.byteLength;
+}
+
+function row(tbody, name, size, raw, ms, cls) {
+  const tr = document.createElement("tr");
+  if (cls) tr.className = cls;
+  const pct = raw ? (100 * size / raw).toFixed(2) + " %" : "—";
+  const bpb = raw ? (8 * size / raw).toFixed(3) : "—";
+  tr.innerHTML = `<td>${name}</td><td>${size.toLocaleString("ru-RU")}</td><td>${pct}</td>` +
+                 `<td>${bpb}</td><td>${ms === null ? "—" : ms.toFixed(0) + " мс"}</td>`;
+  tbody.appendChild(tr);
+  return tr;
+}
+
+async function run() {
+  const btn = $("run");
+  const status = $("status");
+  const bytes = new TextEncoder().encode($("text").value);
+  if (!bytes.length) { status.textContent = "пустой ввод"; return; }
+  btn.disabled = true;
+  status.textContent = "сжимаю…";
+  const tbody = $("res").querySelector("tbody");
+  tbody.innerHTML = "";
+  $("res").hidden = false;
+  $("verdict").textContent = "";
+
+  let gz = null, gzMs = null;
+  try {
+    const t0 = performance.now();
+    gz = await gzipSize(bytes);
+    gzMs = performance.now() - t0;
+  } catch (e) { /* CompressionStream недоступен */ }
+
+  try {
+    const t0 = performance.now();
+    const r = await fetch("/api/compress", { method: "POST", body: bytes });
+    const ms = performance.now() - t0;
+    const j = await r.json();
+    if (j.error) throw new Error(j.error);
+    if (!j.roundtrip) throw new Error("roundtrip не совпал — отказ");
+    if (gz !== null) row(tbody, "gzip (браузер)", gz, bytes.length, gzMs);
+    row(tbody, "cmix-lite", j.cm, bytes.length, ms, "me");
+    const delta = gz !== null ? (100 * (j.cm - gz) / gz).toFixed(1) : null;
+    $("verdict").innerHTML = delta === null
+      ? `cmix-lite: ${j.cm} Б, ${j.bpb.toFixed(3)} бит/байт, roundtrip ✔`
+      : (delta < 0
+          ? `<span class="good">cmix-lite меньше gzip на ${Math.abs(delta)} %</span> · roundtrip ✔`
+          : `<span class="bad">cmix-lite больше gzip на ${delta} %</span> · roundtrip ✔`);
+    status.textContent = `${kb(bytes.length)} → ${j.cm} Б за ${j.ms.toFixed(0)} мс`;
+  } catch (e) {
+    status.innerHTML = `<span class="bad">ошибка: ${e.message}</span>`;
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+$("run").onclick = run;
+
+$("fill").onclick = () => {
+  const base = $("text").value || "текст ";
+  let s = "";
+  while (s.length < 200 * 1024) s += base + "\n";
+  $("text").value = s.slice(0, 200 * 1024);
+  $("status").textContent = `вставлено ${kb(s.length)}`;
+};
+
+$("file").onchange = async (e) => {
+  const f = e.target.files[0];
+  if (!f) return;
+  const buf = new Uint8Array(await f.arrayBuffer());
+  $("text").value = new TextDecoder("utf-8", { fatal: false }).decode(buf.slice(0, 400000));
+  $("status").textContent = `${f.name}: показаны первые ${kb(400000)}`;
+};
+
+function b64(bytes) {
+  let s = "";
+  const chunk = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunk)
+    s += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
+  return btoa(s);
+}
+
+$("runsolid").onclick = async () => {
+  const list = $("files").files;
+  if (!list.length) { $("sstatus").textContent = "выберите файлы"; return; }
+  const files = [];
+  for (const f of list) {
+    const buf = new Uint8Array(await f.arrayBuffer());
+    files.push({ name: f.name, b64: b64(buf) });
+  }
+  $("sstatus").textContent = "сжимаю…";
+  try {
+    const r = await fetch("/api/solid", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ files })
+    });
+    const j = await r.json();
+    if (j.error) throw new Error(j.error);
+    const tbody = $("sres").querySelector("tbody");
+    tbody.innerHTML = "";
+    $("sres").hidden = false;
+    row(tbody, `обычный (${j.files} файлов)`, j.plain, j.raw, null);
+    row(tbody, "solid (B4)", j.solid, j.raw, null, "me");
+    $("sstatus").innerHTML = `roundtrip ${j.roundtrip ? "✔" : "<span class=bad>✘</span>"}, ` +
+      `выигрыш solid ×${j.gain.toFixed(2)}`;
+  } catch (e) {
+    $("sstatus").innerHTML = `<span class="bad">ошибка: ${e.message}</span>`;
+  }
+};
+</script>
+</body>
+</html>
