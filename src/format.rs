@@ -1,7 +1,7 @@
-//! Контейнер архива `.cmx`, версия 2 (SPEC §7).
+//! Контейнер архива `.cmx`, версия 3 (SPEC §7).
 //!
 //! ```text
-//!   "CMXL" | ver=2 | mem_delta | lr | reserved(0)      8 байт заголовка
+//!   "CMXL" | ver=3 | mem_delta | lr | reserved(0)     8 байт заголовка
 //!   повтор: u32 len | тело (cm-блок, len байт)         по одному на файл, порядок метаданных
 //!   метаданные (cm-блок)
 //!   u64 meta_offset | u64 meta_len | u32 crc32(meta)
@@ -12,6 +12,7 @@
 //! «чужим» конфигом (и это ловится тестом `format_config_roundtrip`).
 
 use std::collections::BTreeSet;
+use rayon::prelude::*;
 
 use crate::bwt;
 use crate::cm;
@@ -21,13 +22,15 @@ use crate::config::{Config, Estimator};
 use crate::preprocess;
 use crate::error::{Error, Result};
 use crate::util::crc32;
+use crate::word;
 
 pub const MAGIC: &[u8; 4] = b"CMXL";
-pub const VERSION: u8 = 2;
+pub const VERSION: u8 = 3;
 pub const HEADER_LEN: usize = 8;
 const FOOTER_MAGIC: &[u8; 7] = b"ENDLITE";
 const FOOTER_LEN: usize = 8 + 8 + 4 + 7;
-const META_HEAD: &str = "CMXLITE-META 2";
+const META_HEAD_V2: &str = "CMXLITE-META 2";
+const META_HEAD: &str = "CMXLITE-META 3";
 const MAX_FILE: u64 = u32::MAX as u64;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -39,9 +42,8 @@ pub struct Entry {
     /// B5: тело сохранено после BPE-препроцессора (восстанавливать через
     /// `preprocess::decode`). Без этого флага распаковка вернула бы мусор.
     pub pre: bool,
-    /// PR-022: режим тела. 0 = raw (cm-блок), 1 = BPE (`pre`), 2 = BWT+MTF+RLE,
-    /// 3 = BWT+RLE. Цепочка после BWT — тоже per-file решение
-    /// (замер examples/bwt_table.rs).
+    /// Режим тела: 0 = raw, 1 = BPE, 2 = BWT+MTF+RLE2, 3 = BWT+RLE2,
+    /// 14/15 = BWT+M1FF+RLE2 без/с E8E9 (v3 only).
     pub mode: u8,
 }
 
@@ -79,6 +81,11 @@ pub fn serialize_meta(entries: &[Entry]) -> Vec<u8> {
                 5 => 'B',
                 6 => 'C',
                 10 => 'z',
+                11 => 'w',
+                12 => 'h',
+                13 => 'R',
+                14 => 'm',
+                15 => 'M',
                 _ => 'f',
             }
         };
@@ -89,9 +96,18 @@ pub fn serialize_meta(entries: &[Entry]) -> Vec<u8> {
 }
 
 pub fn parse_meta(data: &[u8]) -> Result<Vec<Entry>> {
+    parse_meta_version(data, VERSION)
+}
+
+fn parse_meta_version(data: &[u8], version: u8) -> Result<Vec<Entry>> {
     let text = std::str::from_utf8(data).map_err(|_| Error::MetaNotUtf8)?;
     let mut lines = text.lines();
-    if lines.next().map(str::trim) != Some(META_HEAD) {
+    let expected = match version {
+        2 => META_HEAD_V2,
+        3 => META_HEAD,
+        _ => return Err(Error::BadVersion { found: version }),
+    };
+    if lines.next().map(str::trim) != Some(expected) {
         return Err(Error::MetaCorrupt("unexpected header line"));
     }
     let n: usize = lines
@@ -126,6 +142,11 @@ pub fn parse_meta(data: &[u8]) -> Result<Vec<Entry>> {
             "B" => (false, 5),
             "C" => (false, 6),
             "z" => (false, 10),
+            "w" => (false, 11),
+            "h" if version == 3 => (false, 12),
+            "R" if version == 3 => (false, 13),
+            "m" if version == 3 => (false, 14),
+            "M" if version == 3 => (false, 15),
             "d" => (true, 0),
             _ => return Err(Error::MetaCorrupt("unknown entry kind")),
         };
@@ -151,7 +172,8 @@ pub fn check_path(path: &str) -> Result<()> {
     Ok(())
 }
 
-/// Режим тела файла (FMT §13): 0 raw, 1 BPE, 2 BWT+MTF+RLE, 3 BWT+RLE.
+/// Режим тела файла: 0 raw, 1 BPE, 2/3 BWT, 4–6 E8E9-варианты,
+/// 7–10 LZ-варианты, 11 W1 (словарь слов + CM).
 const MODE_RAW: u8 = 0;
 const MODE_BPE: u8 = 1;
 const MODE_BWT_MTF: u8 = 2;
@@ -171,12 +193,23 @@ const MODE_LZ_BWT: u8 = 9;
 /// Быстрый LZ-поток без дорогой CM-модели. Используется только когда
 /// он не больше лучшего кандидата; это сохраняет размер и сокращает CPU.
 const MODE_LZ_RAW: u8 = 10;
+/// W1: file-local static word dictionary, then CM range coding.
+const MODE_WORD: u8 = 11;
+/// Extension-routed hybrid word/space tokenization.
+const MODE_WORD_HYBRID: u8 = 12;
+/// x86-64 ELF: E8E9 filter, then run-length coding of zero runs, then CM.
+const MODE_ELF_ZERO_RUN: u8 = 13;
+/// M1FF→RLE2 (v3 entry kinds m/M; legacy v2 metadata remains unchanged).
+const MODE_BWT_M1FF: u8 = 14;
+const MODE_BWT_M1FF_E8: u8 = 15;
+const FLAG_M1FF: u8 = 0x02;
 const FLAG_E8: u8 = 0x80;
 
 fn is_bwt_mode(mode: u8) -> bool {
     matches!(
         mode,
         MODE_BWT_MTF | MODE_BWT | MODE_BWT_MTF_E8 | MODE_BWT_E8 | MODE_LZ_BWT_MTF | MODE_LZ_BWT
+            | MODE_BWT_M1FF | MODE_BWT_M1FF_E8
     )
 }
 
@@ -190,7 +223,7 @@ fn mode_with_mtf(mode: u8) -> bool {
 }
 
 fn mode_has_e8(mode: u8) -> bool {
-    matches!(mode, MODE_E8E9 | MODE_BWT_MTF_E8 | MODE_BWT_E8)
+    matches!(mode, MODE_E8E9 | MODE_BWT_MTF_E8 | MODE_BWT_E8 | MODE_BWT_M1FF_E8)
 }
 
 /// Стоит ли считать BWT-вариант целиком. Крупный файл режется на блоки по 1 МиБ,
@@ -224,11 +257,139 @@ fn apply_chain(b: &[u8], with_mtf: bool) -> Vec<u8> {
     }
 }
 
+
+/// Encode zero runs as `0 | varint(count)`. A count of zero represents one
+/// literal zero; positive counts represent that many consecutive zero bytes.
+fn encode_zero_runs(data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(data.len());
+    let mut i = 0;
+    while i < data.len() {
+        if data[i] != 0 {
+            out.push(data[i]);
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < data.len() && data[i] == 0 { i += 1; }
+        let mut count = i - start;
+        if count == 1 { count = 0; }
+        out.push(0);
+        loop {
+            let mut b = (count & 0x7f) as u8;
+            count >>= 7;
+            if count != 0 { b |= 0x80; }
+            out.push(b);
+            if count == 0 { break; }
+        }
+    }
+    out
+}
+
+fn decode_zero_runs(data: &[u8], want: usize) -> Result<Vec<u8>> {
+    let mut out = Vec::with_capacity(want.min(1 << 26));
+    let mut i = 0;
+    while i < data.len() {
+        let b = data[i];
+        i += 1;
+        if b != 0 {
+            if out.len() == want { return Err(Error::BodyTableCorrupt("zero-run: output exceeds expected size")); }
+            out.push(b);
+            continue;
+        }
+        let mut count = 0usize;
+        let mut shift = 0u32;
+        let mut done = false;
+        for _ in 0..10 {
+            let byte = *data.get(i).ok_or(Error::BodyTableCorrupt("zero-run: truncated count"))?;
+            i += 1;
+            let part = (byte & 0x7f) as usize;
+            if shift >= usize::BITS || part > (usize::MAX >> shift) {
+                return Err(Error::BodyTableCorrupt("zero-run: count overflow"));
+            }
+            count |= part << shift;
+            if byte & 0x80 == 0 { done = true; break; }
+            shift = shift.checked_add(7).ok_or(Error::BodyTableCorrupt("zero-run: count overflow"))?;
+        }
+        if !done { return Err(Error::BodyTableCorrupt("zero-run: invalid count")); }
+        if count == 0 {
+            if out.len() == want { return Err(Error::BodyTableCorrupt("zero-run: output exceeds expected size")); }
+            out.push(0);
+        } else {
+            if count > want.saturating_sub(out.len()) {
+                return Err(Error::BodyTableCorrupt("zero-run: run exceeds expected size"));
+            }
+            out.resize(out.len() + count, 0);
+        }
+    }
+    if out.len() != want { return Err(Error::BodyTableCorrupt("zero-run: output size mismatch")); }
+    Ok(out)
+}
+
+fn is_x86_64_elf(data: &[u8]) -> bool {
+    data.len() >= 64 && data.starts_with(b"\x7fELF")
+        && data[4] == 2 && data[5] == 1
+        && data.get(18..20) == Some(&[0x3e, 0x00])
+}
+
+/// Return merged, in-bounds executable PROGBITS section ranges for ELF64 LE.
+/// Unsupported/stripped/malformed section tables simply do not select this mode.
+fn elf_exec_ranges(data: &[u8]) -> Option<Vec<(usize, usize)>> {
+    if !is_x86_64_elf(data) { return None; }
+    let shoff = usize::try_from(read_u64(data, 40)?).ok()?;
+    let entsize = u16::from_le_bytes(data.get(58..60)?.try_into().ok()?) as usize;
+    let shnum = u16::from_le_bytes(data.get(60..62)?.try_into().ok()?) as usize;
+    if shoff == 0 || entsize < 64 || shnum == 0 { return None; }
+    let table_bytes = entsize.checked_mul(shnum)?;
+    let table_end = shoff.checked_add(table_bytes)?;
+    if table_end > data.len() { return None; }
+    let mut ranges = Vec::new();
+    for n in 0..shnum {
+        let at = shoff.checked_add(n.checked_mul(entsize)?)?;
+        let kind = read_u32(data, at + 4)?;
+        let flags = read_u64(data, at + 8)?;
+        if kind != 1 || flags & 4 == 0 { continue; } // SHT_PROGBITS + SHF_EXECINSTR
+        let start = usize::try_from(read_u64(data, at + 24)?).ok()?;
+        let len = usize::try_from(read_u64(data, at + 32)?).ok()?;
+        let end = start.checked_add(len)?;
+        if len == 0 { continue; }
+        if end > data.len() { return None; }
+        ranges.push((start, end));
+    }
+    ranges.sort_unstable();
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
+    for (start, end) in ranges {
+        if let Some(last) = merged.last_mut() {
+            if start <= last.1 { last.1 = last.1.max(end); continue; }
+        }
+        merged.push((start, end));
+    }
+    (!merged.is_empty()).then_some(merged)
+}
+
+fn encode_elf_zero_run(data: &[u8], ranges: &[(usize, usize)], cfg: Config) -> Vec<u8> {
+    let mut filtered = data.to_vec();
+    for &(start, end) in ranges { e8::encode(&mut filtered[start..end]); }
+    cm::compress(&encode_zero_runs(&filtered), cfg)
+}
+
 /// Разобрать ОДНО тело по записанному режиму. Вынесено из `extract`, чтобы
 /// солидный поток (PR-030) и обычный файл шли одним и тем же путём: раньше
 /// solid всегда читался как `cm::decompress`, и выбор режима для него был
 /// невозможен, потому что декодер не знал бы, как разбирать тело.
-fn decode_one_body(body: &[u8], mode: u8, pre: bool, cfg: Config, want: usize) -> Result<Vec<u8>> {
+fn decode_one_body(body: &[u8], mode: u8, pre: bool, cfg: Config, want: usize, version: u8) -> Result<Vec<u8>> {
+    if mode == MODE_WORD {
+        return word::decode_version(body, cfg, want, version);
+    }
+    if mode == MODE_WORD_HYBRID {
+        return word::decode_hybrid(body, cfg, want, version);
+    }
+    if mode == MODE_ELF_ZERO_RUN {
+        let tokens = cm::decompress_version(body, cfg, version)?;
+        let mut out = decode_zero_runs(&tokens, want)?;
+        let ranges = elf_exec_ranges(&out).ok_or(Error::BodyTableCorrupt("elf filter: invalid executable sections"))?;
+        for (start, end) in ranges { e8::decode(&mut out[start..end]); }
+        return Ok(out);
+    }
     if matches!(mode, MODE_LZ | MODE_LZ_RAW) {
         // MODE_LZ хранит [флаги][cm(lz-поток)], а быстрый MODE_LZ_RAW
         // хранит [флаги][lz-поток] без контекстной модели.
@@ -237,7 +398,7 @@ fn decode_one_body(body: &[u8], mode: u8, pre: bool, cfg: Config, want: usize) -
             return Err(Error::BodyTableCorrupt("lz body: неизвестные флаги"));
         }
         let stream = if mode == MODE_LZ {
-            cm::decompress(&body[1..], cfg)?
+cm::decompress_version(&body[1..], cfg, version)?
         } else {
             body[1..].to_vec()
         };
@@ -247,13 +408,14 @@ fn decode_one_body(body: &[u8], mode: u8, pre: bool, cfg: Config, want: usize) -
         // [флаги: u8][cm(блоки BWT)] — признак цепочки и E8E9 идут ПЕРЕД
         // телом, иначе длина cm-блока читается со сдвигом на байт.
         let flags = *body.first().ok_or(Error::BodyTableCorrupt("bwt body: пустое тело"))?;
-        if flags & !FLAG_E8 > 1 {
+        if flags & !(FLAG_E8 | FLAG_M1FF | 1) != 0 || flags & 3 == 3 {
             return Err(Error::BodyTableCorrupt("bwt body: неизвестная цепочка"));
         }
         let with_mtf = flags & 1 == 1;
+        let with_m1ff = flags & FLAG_M1FF != 0;
         let with_e8 = flags & FLAG_E8 != 0;
-        let r = cm::decompress(&body[1..], cfg)?;
-        let blocks = undo_chain(&r, with_mtf)?;
+        let r = cm::decompress_version(&body[1..], cfg, version)?;
+        let blocks = undo_chain_kind(&r, with_mtf, with_m1ff)?;
         let mut out = bwt::decode_blocks(&blocks)?;
         if with_e8 {
             e8::decode(&mut out);
@@ -275,9 +437,9 @@ fn decode_one_body(body: &[u8], mode: u8, pre: bool, cfg: Config, want: usize) -
         if b1 != body.len() {
             return Err(Error::BodyTableCorrupt("preprocessed body: length mismatch"));
         }
-        let table = cm::decompress(&body[t0..t1], cfg)?;
+        let table = cm::decompress_version(&body[t0..t1], cfg, version)?;
         let model = preprocess::deserialize(&table)?;
-        let coded = cm::decompress(&body[t1..b1], cfg)?;
+        let coded = cm::decompress_version(&body[t1..b1], cfg, version)?;
         preprocess::decode(&model, &coded)
     } else {
         // raw / E8E9: [флаги: u8][модель]
@@ -285,7 +447,7 @@ fn decode_one_body(body: &[u8], mode: u8, pre: bool, cfg: Config, want: usize) -
         if flags & !FLAG_E8 != 0 {
             return Err(Error::BodyTableCorrupt("raw body: неизвестные флаги"));
         }
-        let mut out = cm::decompress(&body[1..], cfg)?;
+        let mut out = cm::decompress_version(&body[1..], cfg, version)?;
         if flags & FLAG_E8 != 0 {
             e8::decode(&mut out);
         }
@@ -293,9 +455,11 @@ fn decode_one_body(body: &[u8], mode: u8, pre: bool, cfg: Config, want: usize) -
     }
 }
 
-fn undo_chain(r: &[u8], with_mtf: bool) -> Result<Vec<u8>> {
+fn undo_chain_kind(r: &[u8], with_mtf: bool, with_m1ff: bool) -> Result<Vec<u8>> {
     let t = bwt::rle2_decode(r)?;
-    if with_mtf {
+    if with_m1ff {
+        Ok(bwt::m1ff_decode(&t))
+    } else if with_mtf {
         bwt::mtf_decode(&t)
     } else {
         Ok(t)
@@ -307,6 +471,14 @@ fn bwt_body_from_chain(chain: &[u8], cfg: Config, with_mtf: bool, with_e8: bool)
     let body_c = compress_step(chain, cfg);
     let mut v = Vec::with_capacity(1 + body_c.len());
     v.push(u8::from(with_mtf) | if with_e8 { FLAG_E8 } else { 0 });
+    v.extend_from_slice(&body_c);
+    v
+}
+
+fn bwt_m1ff_body_from_chain(chain: &[u8], cfg: Config, with_e8: bool) -> Vec<u8> {
+    let body_c = compress_step(chain, cfg);
+    let mut v = Vec::with_capacity(1 + body_c.len());
+    v.push(FLAG_M1FF | if with_e8 { FLAG_E8 } else { 0 });
     v.extend_from_slice(&body_c);
     v
 }
@@ -400,11 +572,13 @@ struct Probe {
     raw: Option<Vec<u8>>,
     bwt_mtf: Option<Vec<u8>>,
     bwt_plain: Option<Vec<u8>>,
+    bwt_m1ff: Option<Vec<u8>>,
     bpe: Option<Vec<u8>>,
     /// Тела с E8E9 — только для данных, где шаблон CALL/JMP вообще встречается.
     raw_e8: Option<Vec<u8>>,
     bwt_mtf_e8: Option<Vec<u8>>,
     bwt_plain_e8: Option<Vec<u8>>,
+    bwt_m1ff_e8: Option<Vec<u8>>,
 }
 
 /// Выбрать режим и закодировать тело. Возвращает `(тело, режим)`.
@@ -419,8 +593,11 @@ fn encode_best_body(data: &[u8], cfg: Config) -> Result<(Vec<u8>, u8)> {
         MODE_BWT => p.bwt_plain,
         MODE_BWT_MTF_E8 => p.bwt_mtf_e8,
         MODE_BWT_E8 => p.bwt_plain_e8,
+        MODE_BWT_M1FF => p.bwt_m1ff,
+        MODE_BWT_M1FF_E8 => p.bwt_m1ff_e8,
         MODE_E8E9 => p.raw_e8,
         MODE_BPE => p.bpe,
+        MODE_WORD => None,
         MODE_LZ_RAW => None,
         _ => p.raw,
     };
@@ -433,6 +610,14 @@ fn encode_best_body(data: &[u8], cfg: Config) -> Result<(Vec<u8>, u8)> {
             let (body, ok) = encode_bpe_body(data, cfg)?;
             (body, if ok { MODE_BPE } else { MODE_RAW })
         }
+        MODE_BWT_M1FF | MODE_BWT_M1FF_E8 => {
+            let mut buf;
+            let src = if mode_has_e8(p.mode) {
+                buf = data.to_vec(); e8::encode(&mut buf); &buf[..]
+            } else { data };
+            let blocks = bwt::encode_blocks(src);
+            (bwt_m1ff_body_from_chain(&bwt::rle2_encode(&bwt::m1ff_encode(&blocks)), cfg, mode_has_e8(p.mode)), p.mode)
+        }
         m if is_bwt_mode(m) => (
             bwt_body(data, cfg, mode_with_mtf(m), mode_has_e8(m)),
             m,
@@ -443,8 +628,30 @@ fn encode_best_body(data: &[u8], cfg: Config) -> Result<(Vec<u8>, u8)> {
             (raw_body_from_payload(&buf, cfg, true), MODE_E8E9)
         }
         MODE_LZ_RAW => (lz_raw_body(data), MODE_LZ_RAW),
+        MODE_WORD => (word::encode(data, cfg), MODE_WORD),
         _ => (raw_body_from_payload(data, cfg, false), MODE_RAW),
     })
+}
+
+/// Route long `.py` files through hybrid. Although the isolated `.log` sample
+/// beat W1, the normal router already chooses a much smaller BWT body for it;
+/// forcing hybrid there enlarged the full corpus archive. The 256 KiB floor
+/// avoids extrapolating the `.py` result to tiny files. Solid archives use the
+/// normal content-based selector because a merged stream has no single extension.
+fn encode_best_body_for_path(data: &[u8], cfg: Config, path: &str) -> Result<(Vec<u8>, u8)> {
+    if data.len() >= PROBE_MIN {
+        if let Some(ranges) = elf_exec_ranges(data) {
+            return Ok((encode_elf_zero_run(data, &ranges, cfg), MODE_ELF_ZERO_RUN));
+        }
+    }
+    let extension = std::path::Path::new(path).extension().and_then(std::ffi::OsStr::to_str);
+    if data.len() >= PROBE_MIN
+        && extension.is_some_and(|e| e.eq_ignore_ascii_case("py"))
+    {
+        Ok((word::encode_hybrid(data, cfg), MODE_WORD_HYBRID))
+    } else {
+        encode_best_body(data, cfg)
+    }
 }
 
 /// Стоит ли применять E8E9 к этим данным: плотность шаблонов CALL/JMP на голове
@@ -473,10 +680,12 @@ fn probe(data: &[u8], cfg: Config) -> Probe {
         raw: None,
         bwt_mtf: None,
         bwt_plain: None,
+        bwt_m1ff: None,
         bpe: None,
         raw_e8: None,
         bwt_mtf_e8: None,
         bwt_plain_e8: None,
+        bwt_m1ff_e8: None,
     };
     if n < 4096 {
         return cache;
@@ -493,45 +702,70 @@ fn probe(data: &[u8], cfg: Config) -> Probe {
         head
     };
 
-    // PR-038: проба распараллелена по ветвям. raw-тело и две BWT-цепочки
-    // независимы (BWT-часть считается один раз на голове), а модель — самая
-    // дорогая часть; на 2 ядрах это почти вдвое сокращает время пробы.
-    // Порядок склейки результатов фиксирован, поэтому выбор режима и тела
-    // остаются байт-в-байт теми же, что при последовательном счёте.
+    // W1-fast: detect the known word-heavy class before launching the more
+    // expensive BWT/MTF and LZ probes. Keep the same conservative >12% raw-CM
+    // gate used below; if it does not qualify, continue through all modes.
+    if n >= PROBE_MIN
+        && !use_e8
+        && word::word_byte_density(h) >= 0.50
+        && word::dictionary_gain(h) > h.len() / 6
+        && raw_body_from_payload(h, cfg, false).len().saturating_mul(100) > h.len().saturating_mul(12)
+    {
+        cache.mode = MODE_WORD;
+        return cache;
+    }
+
+    // Independent raw/MTF/plain-BWT/M1FF probes share the global Rayon pool.
     let blocks = bwt::encode_blocks(h);
-    let want = whole;
-    let (raw, mtf_body, bwt_body_res) = std::thread::scope(|sc| {
-        let t_raw = sc.spawn(|| raw_body_from_payload(h, cfg, use_e8));
-        let t_mtf = sc.spawn(|| {
-            let chain = apply_chain(&blocks, true);
-            bwt_body_from_chain(&chain, cfg, true, use_e8)
-        });
-        let chain = apply_chain(&blocks, false);
-        let bwt_body = bwt_body_from_chain(&chain, cfg, false, use_e8);
-        (t_raw.join().unwrap(), t_mtf.join().unwrap(), bwt_body)
-    });
-    let _ = want;
+    let (raw, (mtf_body, (bwt_body_res, m1ff_body))) = rayon::join(
+        || raw_body_from_payload(h, cfg, use_e8),
+        || {
+            rayon::join(
+                || {
+                    let chain = apply_chain(&blocks, true);
+                    bwt_body_from_chain(&chain, cfg, true, use_e8)
+                },
+                || rayon::join(
+                    || {
+                        let chain = apply_chain(&blocks, false);
+                        bwt_body_from_chain(&chain, cfg, false, use_e8)
+                    },
+                    || {
+                        let chain = bwt::rle2_encode(&bwt::m1ff_encode(&blocks));
+                        bwt_m1ff_body_from_chain(&chain, cfg, use_e8)
+                    },
+                ),
+            )
+        },
+    );
 
     let mut best = (raw.len(), if use_e8 { MODE_E8E9 } else { MODE_RAW });
     if whole {
         if use_e8 { cache.raw_e8 = Some(raw) } else { cache.raw = Some(raw) }
     }
 
-    let (m_mtf, m_bwt) = if use_e8 { (MODE_BWT_MTF_E8, MODE_BWT_E8) } else { (MODE_BWT_MTF, MODE_BWT) };
+    let (m_mtf, m_bwt, m_m1ff) = if use_e8 {
+        (MODE_BWT_MTF_E8, MODE_BWT_E8, MODE_BWT_M1FF_E8)
+    } else {
+        (MODE_BWT_MTF, MODE_BWT, MODE_BWT_M1FF)
+    };
     let mut best_chain = (usize::MAX, m_mtf);
-    for (with_mtf, mode, body) in [
-        (true, m_mtf, mtf_body),
-        (false, m_bwt, bwt_body_res),
+    for (kind, mode, body) in [
+        (0u8, m_mtf, mtf_body),
+        (1u8, m_bwt, bwt_body_res),
+        (2u8, m_m1ff, m1ff_body),
     ] {
         if body.len() < best_chain.0 {
             best_chain = (body.len(), mode);
         }
         if whole {
-            match (use_e8, with_mtf) {
-                (true, true) => cache.bwt_mtf_e8 = Some(body),
-                (true, false) => cache.bwt_plain_e8 = Some(body),
-                (false, true) => cache.bwt_mtf = Some(body),
-                (false, false) => cache.bwt_plain = Some(body),
+            match (use_e8, kind) {
+                (true, 0) => cache.bwt_mtf_e8 = Some(body),
+                (true, 1) => cache.bwt_plain_e8 = Some(body),
+                (true, _) => cache.bwt_m1ff_e8 = Some(body),
+                (false, 0) => cache.bwt_mtf = Some(body),
+                (false, 1) => cache.bwt_plain = Some(body),
+                (false, _) => cache.bwt_m1ff = Some(body),
             }
         }
     }
@@ -561,6 +795,19 @@ fn probe(data: &[u8], cfg: Config) -> Probe {
                 best = (b.len(), mode);
             }
         }
+    }
+
+    // W1: a file-local static word dictionary amortizes its table on long,
+    // word-heavy data. The head's cheap dictionary-gain estimate selects it;
+    // avoid a second CM probe here, since it would encode the sample twice.
+    // The <=12% gate leaves already-compressible logs/JSON on their proven path.
+    if n >= PROBE_MIN
+        && !use_e8
+        && best.0.saturating_mul(100) > h.len().saturating_mul(12)
+        && word::word_byte_density(h) >= 0.50
+        && word::dictionary_gain(h) > h.len() / 6
+    {
+        best.1 = MODE_WORD;
     }
 
     // BPE из пробы убран (PR-026): ни одного выигрыша на семи файлах корпуса
@@ -675,25 +922,13 @@ pub fn build_with(files: &[(String, Vec<u8>)], cfg: Config, solid: bool) -> Resu
         arch.extend_from_slice(&(body.len() as u32).to_le_bytes());
         arch.extend_from_slice(&body);
     } else {
-        // B5: препроцессор — per-file опция. Файлы независимы, поэтому их
-        // дорогой выбор режима можно считать параллельно. Порядок результатов
-        // остаётся порядком `files`, так что архив воспроизводим байт-в-байт.
-        let encoded: Vec<Result<(Vec<u8>, u8)>> = std::thread::scope(|scope| {
-            let workers = std::thread::available_parallelism().map_or(1, |n| n.get());
-            let mut out = Vec::with_capacity(files.len());
-            for batch in files.chunks(workers) {
-                let jobs: Vec<_> = batch
-                    .iter()
-                    .map(|(_, data)| scope.spawn(move || encode_best_body(data, cfg)))
-                    .collect();
-                out.extend(jobs.into_iter().map(|job| {
-                    job.join()
-                        .map_err(|_| Error::BodyTableCorrupt("поток кодирования завершился аварийно"))
-                        .and_then(|result| result)
-                }));
-            }
-            out
-        });
+        // Files are independent. Rayon keeps one bounded worker pool shared
+        // with the BWT block tasks and uses indexed collection to preserve the
+        // archive's deterministic file order.
+        let encoded: Vec<Result<(Vec<u8>, u8)>> = files
+            .par_iter()
+            .map(|(path, data)| encode_best_body_for_path(data, cfg, path))
+            .collect();
         for ((e, (_path, data)), encoded) in file_entries.iter_mut().zip(files.iter()).zip(encoded) {
             let (best, mode) = encoded?;
             e.mode = mode;
@@ -743,6 +978,7 @@ pub struct Archive<'a> {
     solid_cache: std::cell::RefCell<Option<Vec<u8>>>,
     bodies: &'a [u8],
     spans: Vec<(usize, usize)>,
+    version: u8,
 }
 
 impl<'a> Archive<'a> {
@@ -754,7 +990,7 @@ impl<'a> Archive<'a> {
             return Err(Error::BadMagic);
         }
         let ver = data[4];
-        if ver != VERSION {
+        if ver != 2 && ver != VERSION {
             return Err(Error::BadVersion { found: ver });
         }
         let cfg = Config::with_estimator(data[5], data[6], Estimator::from_u8(data[7] & 0x03)?)?;
@@ -784,7 +1020,7 @@ impl<'a> Archive<'a> {
         if actual != meta_crc {
             return Err(Error::MetaCrcMismatch { expected: meta_crc, actual });
         }
-        let entries = parse_meta(&cm::decompress(meta_c, cfg)?)?;
+        let entries = parse_meta_version(&cm::decompress_version(meta_c, cfg, ver)?, ver)?;
         // бит 0 байта 7 = solid-режим (одно общее тело на все файлы, B4)
         let solid = data[7] & 0x80 != 0;
 
@@ -798,7 +1034,7 @@ impl<'a> Archive<'a> {
             if off_end > bodies.len() {
                 return Err(Error::BodyTableCorrupt("solid offsets out of range"));
             }
-            let off_raw = cm::decompress(&bodies[p..off_end], cfg)?;
+            let off_raw = cm::decompress_version(&bodies[p..off_end], cfg, ver)?;
             let mut offsets = Vec::new();
             for chunk in off_raw.chunks_exact(8) {
                 let mut a = [0u8; 8];
@@ -841,6 +1077,7 @@ impl<'a> Archive<'a> {
                 solid,
                 bodies: &bodies[body_start..body_start + body_len],
                 spans,
+                version: ver,
                 solid_cache: std::cell::RefCell::new(None),
             });
         }
@@ -860,7 +1097,7 @@ impl<'a> Archive<'a> {
         if p != mstart {
             return Err(Error::BodyTableCorrupt("gap between bodies and metadata"));
         }
-        Ok(Self { entries, cfg, solid, bodies, spans, solid_cache: std::cell::RefCell::new(None) })
+        Ok(Self { entries, cfg, solid, bodies, spans, version: ver, solid_cache: std::cell::RefCell::new(None) })
     }
 
     /// Параметры кодека, записанные при сборке (SPEC §7 п.2).
@@ -894,7 +1131,7 @@ impl<'a> Archive<'a> {
                     .filter(|e| !e.is_dir)
                     .map(|e| e.size as usize)
                     .sum();
-                *cache = Some(decode_one_body(self.bodies, mode, false, self.cfg, want)?);
+                *cache = Some(decode_one_body(self.bodies, mode, false, self.cfg, want, self.version)?);
             }
             let all = cache.as_ref().ok_or(Error::BodyTableCorrupt("solid cache"))?;
             all.get(off..off + len)
@@ -925,7 +1162,7 @@ impl<'a> Archive<'a> {
                 .nth(index)
                 .map(|e| e.size as usize)
                 .unwrap_or(0);
-            decode_one_body(body, entry_mode, entry_pre, self.cfg, entry_size)?
+            decode_one_body(body, entry_mode, entry_pre, self.cfg, entry_size, self.version)?
         };
         let entry = self
             .entries
@@ -963,5 +1200,29 @@ impl<'a> Archive<'a> {
             }
         }
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod m1ff_chain_tests {
+    use super::*;
+
+    #[test]
+    fn m1ff_modes_14_and_15_roundtrip() {
+        let cfg = Config::default();
+        let original = std::fs::read("tests/corpus/source.rs").expect("source corpus");
+        for with_e8 in [false, true] {
+            let mut filtered = original.clone();
+            if with_e8 {
+                e8::encode(&mut filtered);
+            }
+            let blocks = bwt::encode_blocks(&filtered);
+            let chain = bwt::rle2_encode(&bwt::m1ff_encode(&blocks));
+            let body = bwt_m1ff_body_from_chain(&chain, cfg, with_e8);
+            let mode = if with_e8 { MODE_BWT_M1FF_E8 } else { MODE_BWT_M1FF };
+            let restored = decode_one_body(&body, mode, false, cfg, original.len(), VERSION)
+                .expect("decode M1FF body");
+            assert_eq!(restored, original);
+        }
     }
 }

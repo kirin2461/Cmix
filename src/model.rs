@@ -21,7 +21,7 @@ use crate::segment::{HashTable, S16, P_FINAL_MAX, P_FINAL_MIN};
 
 pub const NORDER: usize = 6;
 pub const ORDERS: [u32; NORDER] = [1, 2, 3, 4, 6, 8];
-pub const NIN: usize = 13; // 6 order + word + sparse + match + order-0 + rep×2 + классы байт (B7)
+pub const NIN: usize = 15; // добавлен PAQ-style sparse context (байты -1 и -3)
 pub const NREP: usize = 4; // кэш последних расстояний (LZMA/zstd/brotli используют 4; MATH §7.1)
 pub const MATCH_MIN: u32 = 6;
 /// Порог включения режима серий (SPEC §14.1): ниже него флаг не окупается.
@@ -219,19 +219,23 @@ pub struct Model {
     orders: Vec<HashTable>,
     word_tab: HashTable,
     sparse_tab: HashTable,
+    sparse13_tab: HashTable,
     o0: Vec<S16>,
     obase: [u64; NORDER],
     word_base: u64,
     /// PR-035: длина текущего токена, насыщенная на 3
     tok_pos_prev: u32,
     sparse_base: u64,
+    sparse13_base: u64,
     class_base: u64,
+    far_class: usize,
     /// Классы двух последних байтов, посчитанные один раз за байт (в `start_byte`).
     /// Раньше гейт микшера считал `byte_class(hist & 0xFF)` в predict() на КАЖДОМ
     /// бите, то есть 8 раз за байт вместо одного раза (`class_base` — уже 1 раз).
     cls1: usize,
     cls2: usize,
     class_tab: HashTable,
+    far_class_tab: Vec<S16>,
     word_hash: u64,
 
     match_tab: Vec<u32>,
@@ -260,7 +264,7 @@ pub struct Model {
     /// данных; SSE в lpaq/paq именно этот слой и добавляет.
     w2: Vec<i32>,
     m2ctx: usize,
-    s2: [i32; 4],
+    s2: [i32; 5],
     pfinal: i32,
     pmix: i32,
     lr: i32,
@@ -292,9 +296,14 @@ impl Model {
         let orders: Vec<HashTable> = sizes.iter().map(|&b| HashTable::new(b)).collect();
         let mut mix = vec![0i32; MIXSETS * NIN];
         for s in 0..MIXSETS {
-            for i in 0..NIN {
-                mix[s * NIN + i] = 65536 / NIN as i32;
+            let base = s * NIN;
+            // Keep the previous 14 experts' initial mixture byte-for-byte
+            // equivalent; the new sparse expert starts gated off and learns
+            // only if its online gradient improves the coding loss.
+            for i in 0..14 {
+                mix[base + i] = 65536 / 14;
             }
+            mix[base + 14] = 0;
         }
         let tables = Box::new(Tables::new());
         let apm1 = Apm::new(256, &tables);
@@ -310,18 +319,23 @@ impl Model {
             orders,
             word_tab: HashTable::new(d(20)),
             sparse_tab: HashTable::new(d(20)),
+            // PAQ-style sparse pair at offsets 1 and 3, skipping the byte at -2.
+            sparse13_tab: HashTable::new(d(19)),
             o0: vec![S16::init(); 256],
             obase: [0; NORDER],
             word_base: 0,
             tok_pos_prev: 0,
             sparse_base: 0,
+            sparse13_base: 0,
             class_base: 0,
+            far_class: 0,
             // ВАЖНО: не 0, а класс нулевого байта (4). Ноль — валидный байт,
             // и его класс не совпадает с классом «ничего не было» (нашёл отладочный
             // тест: до первого байта гистограмма = 0, значит класс = 4).
             cls1: CLASS_TABLE[0] as usize,
             cls2: CLASS_TABLE[0] as usize,
             class_tab: HashTable::new(d(16)),
+            far_class_tab: vec![S16::init(); 12 * 256],
             word_hash: 0,
             match_tab: vec![0u32; 1 << d(21)],
             m_ptr: 0,
@@ -341,20 +355,20 @@ impl Model {
             w2: {
                 // старт ровно в прежнем отношении (1:1:2): пока веса не выучились,
                 // поток совпадает с эталоном по смыслу, а не «примерно»
-                let mut v = vec![0i32; MIXSETS * 4];
-                for m in v.chunks_exact_mut(4) {
+                let mut v = vec![0i32; MIXSETS * 12 * 5];
+                for m in v.chunks_exact_mut(5) {
                     m[0] = 8192;
                     m[1] = 8192;
                     m[2] = 16384;
-                    // PR-033: третий APM стартует с НУЛЕВЫМ весом — микшер сам
-                    // решает, когда ему верить; иначе шум нового каскада сразу
-                    // попадает в выход (первая форма дала 624 070 Б, +102%).
+                    // Новые дальний-контекст эксперт и третий APM начинают с нуля:
+                    // их гейт обучается только если снижает фактический log-loss.
                     m[3] = 0;
+                    m[4] = 0;
                 }
                 v
             },
             m2ctx: 0,
-            s2: [0; 4],
+            s2: [0; 5],
             pfinal: 2048,
             pmix: 2048,
             lr: cfg.lr() as i32,
@@ -382,7 +396,8 @@ impl Model {
             v.push((names[k], t.occupancy()));
         }
         v.push(("word", self.word_tab.occupancy()));
-        v.push(("sparse", self.sparse_tab.occupancy()));
+        v.push(("sparse_2_4", self.sparse_tab.occupancy()));
+        v.push(("sparse_1_3", self.sparse13_tab.occupancy()));
         v.push(("class", self.class_tab.occupancy()));
         v.push(("rep", self.rep_tab.occupancy()));
         v
@@ -420,6 +435,11 @@ impl Model {
         let s = ((h >> 8) & 0xFF) | (((h >> 24) & 0xFF) << 8) | 0x1_0000;
         self.sparse_base = s.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0x5555_5555;
 
+        // PAQ-style sparse context (1,3): retain the most recent and third
+        // most recent byte while skipping the byte between them.
+        let s13 = (h & 0xFF) | (((h >> 16) & 0xFF) << 8) | 0x1_0000;
+        self.sparse13_base = s13.wrapping_mul(0xD6E8_FEB8_6659_FD93) ^ 0x1313_1313;
+
         // B7 (MATH2 §5): класс двух предыдущих байтов как отдельный контекст
         // (аналог UTF8-режима brotli, но без таблиц: 6 классов × 6 = 36 значений).
         self.cls1 = CLASS_TABLE[(h & 0xFF) as usize] as usize;
@@ -432,9 +452,14 @@ impl Model {
         let pos = self.tok_pos_prev.min(3) as u64;
         self.class_base = ((c1 * 6 + c2) * 4 + pos).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xC1A5_5E5E;
 
-        // P4 (RG-каскад) удалён после замера: I(κ₂; x | κ₁) = 0.55 бит, но эта
-        // информация уже доступна через order-4…order-6, поэтому и как 14-й вход,
-        // и как второй слой модель проигрывает (docs/PHYSICS.md §6.4, PR-016).
+        // P4 (RG-inspired): far class of b[-6..-3], conditioned later by c0.
+        // The class is a compact 12-way projection measured in rg_cascade.py.
+        let c3 = CLASS_TABLE[((h >> 16) & 0xFF) as usize] as u64;
+        let c4 = CLASS_TABLE[((h >> 24) & 0xFF) as usize] as u64;
+        let c5 = CLASS_TABLE[((h >> 32) & 0xFF) as usize] as u64;
+        let c6 = CLASS_TABLE[((h >> 40) & 0xFF) as usize] as u64;
+        let far = (c6 * 216 + c5 * 36 + c4 * 6 + c3) % 12;
+        self.far_class = far as usize;
 
         self.match_update_byte();
 
@@ -600,6 +625,15 @@ impl Model {
         };
         self.inputs[12] = tab.stretch[(p >> 10) as usize] as i32;
 
+        let far_ix = self.far_class * 256 + c0 as usize;
+        let p = self.far_class_tab[far_ix].p();
+        self.inputs[13] = tab.stretch[(p >> 10) as usize] as i32;
+
+        let p = {
+            let cx = combine(self.sparse13_base, c0);
+            self.sparse13_tab.get(cx).p()
+        };
+        self.inputs[14] = tab.stretch[(p >> 10) as usize] as i32;
 
         // match model
         let mut mstate = 0usize;
@@ -648,7 +682,7 @@ impl Model {
         let cls = self.cls1;
         let set = cls * MIX0 + (((bitpos as usize) << 3) | mstate);
         self.mctx = set.min(MIXSETS - 1);
-        self.m2ctx = self.mctx;
+        self.m2ctx = self.mctx * 12 + self.far_class;
         let wo = set * NIN;
         let mut dot: i64 = 0;
         for i in 0..NIN {
@@ -682,10 +716,11 @@ impl Model {
         let h3 = h3 & 0xFFFF; // PR-033: 2^16 насыщает (12 бит = 308 238, 16 бит = 307 623)
         let p3 = self.apm3.pp(pmix, h3, tab);
         let s3 = tab.stretch[clamp12(p3) as usize] as i32;
-        self.s2 = [s0, s1, s2, s3];
-        let w2o = self.m2ctx * 4;
+        let s4 = self.inputs[13];
+        self.s2 = [s0, s1, s2, s3, s4];
+        let w2o = self.m2ctx * 5;
         let mut acc: i64 = 0;
-        for i in 0..4 {
+        for i in 0..5 {
             acc += (self.s2[i] as i64) * (self.w2[w2o + i] as i64);
         }
         let z = (acc >> 15).clamp(-2047, 2047) as i32;
@@ -714,8 +749,12 @@ impl Model {
         self.word_tab.get(cx).update(bit);
         let cx = combine(self.sparse_base, c0);
         self.sparse_tab.get(cx).update(bit);
+        let cx = combine(self.sparse13_base, c0);
+        self.sparse13_tab.get(cx).update(bit);
         let cx = combine(self.class_base, c0);
         self.class_tab.get(cx).update(bit);
+        let far_ix = self.far_class * 256 + c0 as usize;
+        self.far_class_tab[far_ix].update(bit);
 
         // B2: обновление rep-экспертов
         if let Some(rb) = self.rep0_byte() {
@@ -741,8 +780,8 @@ impl Model {
         // PR-032: обучение второго слоя по той же логистической ошибке.
         // Шаг меньше первого слоя: здесь всего три входа на набор.
         let err2 = ((bit as i32) << 12) - self.pfinal;
-        let w2o = self.m2ctx * 4;
-        for i in 0..4 {
+        let w2o = self.m2ctx * 5;
+        for i in 0..5 {
             let delta = ((err2 as i64) * (self.s2[i] as i64) * (self.lr as i64)) >> 22;
             let idx = w2o + i;
             self.w2[idx] = (self.w2[idx] + delta.clamp(-(1 << 16), 1 << 16) as i32)

@@ -1,4 +1,4 @@
-//! Контракт контейнера `.cmx` v2 (SPEC §7) и требования к негативным случаям (§9).
+//! Контракт контейнеров `.cmx` v2/v3 (SPEC §7) и негативные случаи (§9).
 
 use cmix_lite::config::Config;
 use cmix_lite::error::Error;
@@ -47,6 +47,39 @@ fn format_roundtrip_multi() {
     let dirs: Vec<&str> =
         all.iter().filter(|(e, _)| e.is_dir).map(|(e, _)| e.path.as_str()).collect();
     assert_eq!(dirs, vec!["data", "src"]);
+}
+
+// oracle:     W1 mode is selected for the checked-in natural-text corpus
+// invariant:  selected dictionary mode roundtrips and metadata preserves mode id
+// negative:   decoder rejects malformed W1 lengths (covered in word unit tests)
+// mutation:   format_word_mode_not_selected, format_word_mode_not_decoded
+#[test]
+fn format_word_dictionary_mode_roundtrips_natural_text() {
+    let data = std::fs::read("tests/corpus/text1m.txt").expect("text corpus");
+    let src = vec![("text1m.txt".to_string(), data.clone())];
+    let arch = format::build(&src, Config::default()).expect("build").arch;
+    let ar = Archive::open(&arch).expect("open");
+    assert_eq!(ar.entries.iter().find(|e| !e.is_dir).unwrap().mode, 11);
+    assert_eq!(ar.extract(0).expect("extract"), data);
+}
+
+// M1FF is an extra v3 router candidate; its metadata and inverse chain must
+// roundtrip, while the marker remains unavailable to v2 metadata.
+#[test]
+fn format_m1ff_v3_metadata_markers_roundtrip() {
+    let data = std::fs::read("tests/corpus/source.rs").expect("source corpus");
+    let src = vec![("source.rs".to_string(), data.clone())];
+    let arch = format::build(&src, Config::default()).expect("build").arch;
+    let ar = Archive::open(&arch).expect("open");
+    assert_eq!(ar.extract(0).expect("extract"), data);
+
+    for mode in [14u8, 15] {
+        let meta = format::serialize_meta(&[Entry {
+            path: "m1ff.bin".to_string(), size: 1, crc: 0, is_dir: false,
+            pre: false, mode,
+        }]);
+        assert_eq!(format::parse_meta(&meta).expect("v3 metadata")[0].mode, mode);
+    }
 }
 
 // oracle:     SPEC §7 п.2 — параметры кодека обязаны читаться из архива
@@ -332,6 +365,17 @@ fn format_fast_lz_mode_roundtrips_repetitive_data() {
 }
 
 #[test]
+fn format_elf_zero_run_mode_roundtrips_x86_64_elf() {
+    let data = std::fs::read("tests/corpus/exe.bin").expect("ELF corpus");
+    let files = vec![("sample.bin".to_string(), data.clone())];
+    let arch = format::build(&files, cfg()).expect("build").arch;
+    let ar = Archive::open(&arch).expect("open");
+    let entry = ar.entries.iter().find(|e| !e.is_dir).expect("entry");
+    assert_eq!(entry.mode, 13, "large x86-64 ELF should use zero-run mode");
+    assert_eq!(ar.extract(0).expect("extract"), data);
+}
+
+#[test]
 fn format_body_mode_per_file_choice() {
     // PR-014: BPE выигрывает на исходниках. PR-022: BWT выигрывает на структурных
     // данных (JSON, лог). Текст не выигрывает ни от чего и остаётся raw.
@@ -394,4 +438,37 @@ fn format_body_mode_per_file_choice() {
             "усечённый архив не должен открываться"
         );
     }
+}
+
+#[test]
+fn opens_and_extracts_version2_archives_using_legacy_predictor() {
+    let config = cfg();
+    let raw = b"A real version-two stream must keep decoding after model changes.\n".repeat(8);
+    let mut archive = Vec::new();
+    archive.extend_from_slice(b"CMXL");
+    archive.push(2);
+    archive.push(config.mem_delta());
+    archive.push(config.lr());
+    archive.push(config.estimator().as_u8());
+
+    let mut body = vec![0u8]; // raw/CM body flags
+    body.extend(cmix_lite::cm::compress_version(&raw, config, 2).unwrap());
+    archive.extend_from_slice(&(body.len() as u32).to_le_bytes());
+    archive.extend_from_slice(&body);
+
+    let metadata = format!(
+        "CMXLITE-META 2\nentries 1\nf {} {} legacy.txt\n",
+        raw.len(),
+        cmix_lite::util::crc32(&raw)
+    );
+    let meta = cmix_lite::cm::compress_version(metadata.as_bytes(), config, 2).unwrap();
+    let meta_offset = archive.len() as u64;
+    archive.extend_from_slice(&meta);
+    archive.extend_from_slice(&meta_offset.to_le_bytes());
+    archive.extend_from_slice(&(meta.len() as u64).to_le_bytes());
+    archive.extend_from_slice(&cmix_lite::util::crc32(&meta).to_le_bytes());
+    archive.extend_from_slice(b"ENDLITE");
+
+    let opened = Archive::open(&archive).expect("v2 archive should open");
+    assert_eq!(opened.extract(0).unwrap(), raw);
 }

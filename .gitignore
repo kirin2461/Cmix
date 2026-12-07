@@ -1,2 +1,5 @@
 target/
 
+
+.cargo/
+.git.corrupt-backup/

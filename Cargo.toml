@@ -14,7 +14,7 @@ name = "cmix"
 path = "src/main.rs"
 
 [dependencies]
-
+rayon = "1.12"
 
 [profile.release]
 opt-level = 3

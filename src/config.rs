@@ -10,9 +10,11 @@ pub const MAX_MEM_DELTA: u8 = 8;
 pub const MIN_LR: u8 = 1;
 pub const MAX_LR: u8 = 255;
 pub const DEFAULT_MEM_DELTA: u8 = 0;
-/// Дефолт из замера (`examples/sweep2`): на корпусе лучший результат при 128..255;
-/// 192 — середина плато, см. docs/THEORY.md §II.5.
-pub const DEFAULT_LR: u8 = 192;
+/// Текущая настройка по контрольному корпусу: lr=128 дал 306 896 Б против
+/// 307 549 Б при lr=192 на 1 911 358 Б, а медианное время снизилось с 7.18 до
+/// 6.78 с на release-сборке Linux (`CARGO_PROFILE_RELEASE_LTO=false`).
+/// Сравнение и мотивация зафиксированы в docs/BENCHMARKS.md.
+pub const DEFAULT_LR: u8 = 128;
 
 /// `mem_delta` — на сколько двоичных порядков урезать таблицы моделей,
 /// `lr` — скорость обучения микшера.

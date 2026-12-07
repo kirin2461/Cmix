@@ -9,10 +9,11 @@
 //! Обратимость: хранится первичный индекс (позиция исходной строки в матрице),
 //! восстановление — через LF-отображение.
 //!
-//! Сложность: суффиксный массив по префиксному удвоению, O(n log² n). Для файлов
-//! до 8 МиБ этого достаточно; для больших нужен SA-IS (отмечено в SPEC §18).
+//! Суффиксный массив строится SA-IS за O(n) времени и O(n) памяти; старый вариант
+//! префиксного удвоения оставлен только как медленный контрольный benchmark.
 
 use crate::error::{Error, Result};
+use rayon::prelude::*;
 
 /// Максимальный размер файла, к которому применяем BWT в этой реализации.
 pub const MAX_BWT: usize = 8 << 20;
@@ -165,6 +166,47 @@ pub fn mtf_decode(data: &[u8]) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+/// M1FF variant: move the symbol at list position 1 to the front; symbols
+/// found after position 1 move to position 1. Position 0 stays in place.
+pub fn m1ff_encode(data: &[u8]) -> Vec<u8> {
+    let mut tbl: Vec<u8> = (0..=255).collect();
+    let mut pos = [0usize; 256];
+    for (i, &b) in tbl.iter().enumerate() { pos[b as usize] = i; }
+    let mut out = Vec::with_capacity(data.len());
+    for &b in data {
+        let j = pos[b as usize];
+        out.push(j as u8);
+        if j == 1 {
+            let first = tbl[0];
+            tbl[0] = b; tbl[1] = first;
+            pos[b as usize] = 0; pos[first as usize] = 1;
+        } else if j > 1 {
+            for k in (2..=j).rev() {
+                let v = tbl[k - 1]; tbl[k] = v; pos[v as usize] = k;
+            }
+            tbl[1] = b; pos[b as usize] = 1;
+        }
+    }
+    out
+}
+
+/// Inverse of `m1ff_encode`; the 256-symbol alphabet makes every index valid.
+pub fn m1ff_decode(data: &[u8]) -> Vec<u8> {
+    let mut tbl: Vec<u8> = (0..=255).collect();
+    let mut out = Vec::with_capacity(data.len());
+    for &x in data {
+        let j = x as usize;
+        let b = tbl[j]; out.push(b);
+        if j == 1 {
+            tbl.swap(0, 1);
+        } else if j > 1 {
+            for k in (2..=j).rev() { tbl[k] = tbl[k - 1]; }
+            tbl[1] = b;
+        }
+    }
+    out
+}
+
 /// RLE нулевых серий. Формат: `0x00, count` = `count` нулей; любой другой байт —
 /// литерал. Однозначно, потому что после `0x00` всегда идёт счётчик.
 ///
@@ -233,11 +275,12 @@ pub fn encode_blocks(data: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Сколько потоков отдаёт `encode_blocks_parallel`.
+/// Целевое число workers для benchmark helper (Rayon использует ту же доступную
+/// параллельность по умолчанию).
 ///
 /// Замер: `examples/par_speed.rs` (2 ядра, text4m.txt, блок 1 МиБ) —
-/// последовательно 0.74 с, в 2 потока 0.42 с (×1.76). Больше потоков, чем ядер,
-/// SA-IS не ускоряет: он упирается в память (две копии по 2n·4 Б на блок).
+/// последовательный BWT 0.74 с, 2-worker BWT 0.42 с. SA-IS на крупных блоках
+/// упирается в память; oversubscription не помогает.
 pub fn block_threads(nblocks: usize) -> usize {
     let cores = std::thread::available_parallelism().map(|v| v.get()).unwrap_or(1);
     cores.clamp(1, 8).min(nblocks.max(1))
@@ -246,28 +289,13 @@ pub fn block_threads(nblocks: usize) -> usize {
 /// Независимые блоки BWT кодируются параллельно: у каждого блока свой суффиксный
 /// массив и своя перестановка, поэтому гонок нет — только общий вход `&[u8]`.
 fn encode_blocks_parallel(chunks: &[&[u8]]) -> Vec<(Vec<u8>, u32)> {
-    let t = block_threads(chunks.len());
-    if t <= 1 || chunks.len() <= 1 {
+    if chunks.len() <= 1 {
         return chunks.iter().map(|c| encode(c)).collect();
     }
-    let mut out: Vec<(Vec<u8>, u32)> = vec![(Vec::new(), 0); chunks.len()];
-    let per = chunks.len().div_ceil(t);
-    std::thread::scope(|scope| {
-        let mut handles = Vec::with_capacity(t);
-        for (idx, part) in out.chunks_mut(per).enumerate() {
-            let base = idx * per;
-            let chunk_part = &chunks[base..base + part.len()];
-            handles.push(scope.spawn(move || {
-                for (slot, chunk) in part.iter_mut().zip(chunk_part) {
-                    *slot = encode(chunk);
-                }
-            }));
-        }
-        for h in handles {
-            h.join().expect("поток BWT паникнул");
-        }
-    });
-    out
+    // The indexed parallel iterator preserves block order. Rayon keeps a shared
+    // worker pool across files, avoiding repeated scoped-thread creation while
+    // allowing nested archive tasks to share the same bounded pool.
+    chunks.par_iter().map(|chunk| encode(chunk)).collect()
 }
 
 pub fn decode_blocks(data: &[u8]) -> Result<Vec<u8>> {

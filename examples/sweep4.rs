@@ -17,7 +17,13 @@ fn main() {
     let mut p = format::HEADER_LEN;
     for e in ar.entries.iter().filter(|e| !e.is_dir) {
         let len = u32::from_le_bytes(arch[p..p + 4].try_into().expect("len")) as usize;
-        let mode = match e.mode { 2 => "bwt+mtf", 3 => "bwt", 1 => "bpe", _ => "raw" };
+        let mode = match e.mode {
+            1 => "bpe",
+            2 => "bwt+mtf",
+            3 => "bwt",
+            11 => "word",
+            _ => "raw",
+        };
         println!("{:12} {:>7} Б  {:4}  ({:.3} б/б)", e.path, len, mode, len as f64 / e.size as f64);
         p += 4 + len;
     }

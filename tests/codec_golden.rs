@@ -40,7 +40,7 @@ fn codec_golden_vectors_stable() {
     let update = std::env::var("UPDATE_GOLDEN").as_deref() == Ok("1");
     let cfg = Config::new(0, 192).expect("cfg");
 
-    let mut produced = String::from("# oracle: cmix-lite v3, Config::new(0, 192), FNV-1a(поток)\n");
+    let mut produced = String::from("# oracle: cmix-lite v3 (far-context expert), Config::new(0, 192), FNV-1a(поток)\n");
     produced.push_str("# формат: <имя> <сжатых байт> <fnv1a>\n");
     for (name, data) in vectors() {
         let c = cm::compress(&data, cfg);

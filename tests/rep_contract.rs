@@ -162,6 +162,13 @@ fn bwt_mtf_rle_roundtrip_property() {
         let mb = bwt::mtf_decode(&m).expect("mtf decode");
         assert_eq!(mb, t, "MTF roundtrip сломан");
 
+        let m1 = bwt::m1ff_encode(&t);
+        let m1b = bwt::m1ff_decode(&m1);
+        assert_eq!(m1b, t, "M1FF roundtrip сломан");
+        let m1_chain = bwt::rle2_encode(&m1);
+        let m1_restored = bwt::m1ff_decode(&bwt::rle2_decode(&m1_chain).expect("M1FF RLE2"));
+        assert_eq!(m1_restored, t, "M1FF+RLE2 roundtrip сломан");
+
         let r = bwt::rle_encode(&m);
         let rb = bwt::rle_decode(&r).expect("rle decode");
         assert_eq!(rb, m, "RLE roundtrip сломан");
