@@ -12,6 +12,7 @@
 | `docs/PR_LOG.md` | журнал найденных дефектов и решений (дефект → как найден → исправление → проверка) |
 | `docs/MATH.md` | **углублённая математика**: мартингалы, байесовские смеси, mirror descent, концентрация, water-filling памяти, rep-расстояния |
 | `docs/FORMATS.md` | обзор промышленных форматов (DEFLATE/gzip, bzip2, xz/LZMA2, Zstandard, Brotli, LZ4, ZIP, 7z) + замеры на нашем корпусе и backlog заимствований |
+| `docs/BENCHMARKS.md` | воспроизводимые результаты размеров, скорости и проверки roundtrip |
 | `src/model.rs` | модель: 6 порядков + word + sparse + match, микшер (SGD по логлоссу), 2 APM |
 | `src/rc.rs` | range coder (carryless), точное деление интервала |
 | `src/segment.rs` | KT-подобные счётчики, хэш-таблицы контекстов |
